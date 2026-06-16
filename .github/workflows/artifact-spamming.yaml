@@ -43,6 +43,7 @@ jobs:
           mkdir -p headless_apk/assets
           
           # Dynamically locate and copy .so files for all available architectures
+          # so far the only .so files are under rapt/renpyandroid/src/main/jniLibs/{arch}/librenpython.so
           for arch in arm64-v8a armeabi-v7a x86_64 x86; do
             if find . -type f -name "*.so" -path "*/$arch/*" | grep -q .; then
               mkdir -p "headless_apk/lib/$arch"
@@ -53,6 +54,8 @@ jobs:
 
           # Safely find and copy the correct Python runtime zip (handles python3.x vs python2.7)
           find . -type f -name "python*.zip" -exec cp {} headless_apk/assets/ \;
+
+          tree headless_apk
           
           # Verify files were extracted successfully
           if [ ! -d "headless_apk/lib/arm64-v8a" ] || [ -z "$(ls -A headless_apk/assets)" ]; then
