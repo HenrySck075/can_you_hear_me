@@ -1,0 +1,104 @@
+name: Compile Headless Engine APKs
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        renpy_version: ['8.5.3', '7.8.7']
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Download and Extract Ren'Py RAPT Binaries
+        run: |
+          VERSION="${{ matrix.renpy_version }}"
+          URL="https://www.renpy.org/dl/${VERSION}/renpy-${VERSION}-rapt.zip"
+          
+          echo "Fetching official RAPT package for version $VERSION..."
+          if wget -q --method=HEAD "$URL"; then
+            wget -q "$URL" -O rapt.zip
+            unzip -q rapt.zip -d rapt_source
+          else
+            echo "Direct RAPT zip not found. Fetching full SDK instead..."
+            wget -q "https://www.renpy.org/dl/${VERSION}/renpy-${VERSION}-sdk.tar.bz2" -O sdk.tar.bz2
+            tar -xf sdk.tar.bz2
+          fi
+
+      - name: Construct Headless APK
+        run: |
+          VERSION="${{ matrix.renpy_version }}"
+          VERSION_CLEAN=$(echo "$VERSION" | tr -d '.')
+          
+          mkdir -p headless_apk/assets
+          
+          # Dynamically locate and copy .so files for all available architectures
+          for arch in arm64-v8a armeabi-v7a x86_64 x86; do
+            if find . -type f -name "*.so" -path "*/$arch/*" | grep -q .; then
+              mkdir -p "headless_apk/lib/$arch"
+              find . -type f -name "*.so" -path "*/$arch/*" -exec cp {} "headless_apk/lib/$arch/" \;
+              echo "Copied native binaries for architecture: $arch"
+            fi
+          done
+
+          # Safely find and copy the correct Python runtime zip (handles python3.x vs python2.7)
+          find . -type f -name "python*.zip" -exec cp {} headless_apk/assets/ \;
+          
+          # Verify files were extracted successfully
+          if [ ! -d "headless_apk/lib/arm64-v8a" ] || [ -z "$(ls -A headless_apk/assets)" ]; then
+            echo "Error: Failed to locate core engine binaries or assets inside the downloaded SDK."
+            exit 1
+          fi
+
+          # Generate the precise Manifest mapping to the dynamic package name
+          cat <<EOF > headless_apk/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="org.henrysck.rendroid2.engine.v$VERSION_CLEAN"
+              android:versionCode="1"
+              android:versionName="$VERSION">
+              <application android:hasCode="false" android:extractNativeLibs="true" />
+          </manifest>
+          EOF
+
+          # Build the raw archive
+          cd headless_apk
+          zip -0 -r ../engine-unsigned.apk AndroidManifest.xml lib/ assets/
+          cd ..
+
+          # Locate Android Build Tools dynamically from the runner environment
+          ZIPALIGN=$(find $ANDROID_HOME/build-tools -name zipalign | sort -V | tail -n 1)
+          APKSIGNER=$(find $ANDROID_HOME/build-tools -name apksigner | sort -V | tail -n 1)
+          
+          echo "Using zipalign at: $ZIPALIGN"
+          echo "Using apksigner at: $APKSIGNER"
+
+          # Align the APK (Mandatory requirement when extractNativeLibs="false")
+          $ZIPALIGN -p -v 4 engine-unsigned.apk engine-aligned.apk
+
+          # Create a dummy keystore for runtime engine verification
+          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "C=US, O=Android, CN=Android Debug"
+          
+          # Sign the aligned payload
+          $APKSIGNER sign --ks debug.keystore --ks-pass pass:android engine-aligned.apk
+          
+          mv engine-aligned.apk "renpy-engine-v${VERSION}.apk"
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: renpy-engine-v${{ matrix.renpy_version }}.apk
+          tag_name: engine-binaries
+          name: "Ren'Py Engine Binaries"
+          body: "Automated dynamic compilation of standalone headless architecture APK layers."
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
